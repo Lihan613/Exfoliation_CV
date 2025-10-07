@@ -63,21 +63,22 @@ def snapshot_from_dets(dets):
 
 def match_snapshots(before, after):
     """
-    Size+class matching with a crossing gate:
-    - CHIP: BEFORE must be Bare *on the left* (center_x_mm < 0)
-            AFTER must be Exfoliated *on the right* (center_x_mm > 0)
-            and area within SIZE_TOL.
-    - CARRIER: Raw Crystal Carrier BEFORE -> Raw Crystal Carrier AFTER by closest area.
-    Greedy one-to-one; AFTER items are used at most once.
+    No position/radius used. Pure size+class matching.
+
+    Rules:
+    - Bare Silicon Chip (BEFORE) can match AFTER Bare or Exfoliated
+      by closest area within SIZE_TOL.
+    - Raw Crystal Carrier (BEFORE) matches AFTER Carrier only, by closest area.
+    - Greedy one-to-one: AFTER items are used at most once.
     """
     used_after = set()
     matches = []
 
-    def best_after_idx(b, candidate_indices):
+    def best_after_idx(b, after_candidates):
         b_area = b["area_mm2"] or 1e-6
         best = None
         best_diff = None
-        for j in candidate_indices:
+        for j in after_candidates:
             if j in used_after:
                 continue
             a = after[j]
@@ -93,18 +94,12 @@ def match_snapshots(before, after):
 
     for i, b in enumerate(before):
         if b["class"] == "Bare Silicon Chip":
-            # Gate: must cross the half (x: left -> right) and class-change to Exfoliated
-            if b["center_x_mm"] >= 0:
-                continue
             cand = [j for j in after_idx
-                    if after[j]["class"] == "Exfoliated Silicon Chip"
-                    and after[j]["center_x_mm"] > 0]
+                    if after[j]["class"] in ("Bare Silicon Chip", "Exfoliated Silicon Chip")]
             j = best_after_idx(b, cand)
-
         elif b["class"] == "Raw Crystal Carrier":
             cand = [j for j in after_idx if after[j]["class"] == "Raw Crystal Carrier"]
             j = best_after_idx(b, cand)
-
         else:
             j = None
 
@@ -113,7 +108,6 @@ def match_snapshots(before, after):
             matches.append((i, j))
 
     return matches
-
 
 def append_history(record):
     with open("movement_history.jsonl", "a") as f:
@@ -369,77 +363,52 @@ while running:
                 pygame.draw.circle(virtual_screen.surface, (255,255,0),
                                    (int(pickup_mid[0]), int(pickup_mid[1])), 6)
 
-                #pmx, pmy = px_to_mm(pickup_mid[0], pickup_mid[1])
-                den = np.linalg.norm([X_mm, Y_mm]) * np.linalg.norm([10, 257]) + 1e-9
-                cosv = np.dot([X_mm, Y_mm], [10, 257]) / den
-                cosv = max(-1.0, min(1.0, cosv))
-                angle_theta = np.degrees(np.arccos(cosv))
-                angle_phi = angle_deg
-                d = 10
-                action = 'UP' if angle_phi < angle_theta else 'DOWN'
-                rotate_angle = 90 + angle_phi - angle_theta if action == 'UP' else -(90 - (angle_phi - angle_theta))
-                if action == 'UP': # if angle_phi > 0 and action == 'UP': 
-                    pmx = X_mm - d*math.sin(math.radians(angle_phi))
-                    pmy = Y_mm + d*math.cos(math.radians(angle_phi))
-                elif action == 'DOWN': # elif angle_phi > 0 and action == 'DOWN':
-                    pmx = X_mm + d*math.sin(math.radians(angle_phi))
-                    pmy = Y_mm - d*math.cos(math.radians(angle_phi))
+                pmx, pmy = px_to_mm(pickup_mid[0], pickup_mid[1])
                 pickup_events.append({
-                    "class": "bare_silicon_chip",
+                    "class": "Bare Silicon Chip",
                     "ts": utc_now(),
                     "center_x_mm": X_mm, "center_y_mm": Y_mm,
                     "width_mm": width_mm, "height_mm": height_mm,
                     "pickup_x_mm": pmx, "pickup_y_mm": pmy,
-                    "angle_deg": angle_deg,
-                    "rotate_angle": rotate_angle
+                    "angle_deg": angle_deg
                 })
             # -------------------------------------------------------------------------
 
             # Carrier pickup (prefer overlapping short side; inset in mm)
             if label == "Raw Crystal Carrier":
-                # sides = [(pts_px[i], pts_px[(i+1)%4]) for i in range(4)]
-                # lens  = [segment_length(a,b) for (a,b) in sides]
-                # idx_sorted = sorted(range(4), key=lambda i: lens[i])
-                # s1, s2 = sides[idx_sorted[0]], sides[idx_sorted[1]]
+                sides = [(pts_px[i], pts_px[(i+1)%4]) for i in range(4)]
+                lens  = [segment_length(a,b) for (a,b) in sides]
+                idx_sorted = sorted(range(4), key=lambda i: lens[i])
+                s1, s2 = sides[idx_sorted[0]], sides[idx_sorted[1]]
 
-                # o1, d1 = side_overlap_or_distance(s1, reference_polys_px, clearance_px=4.0)
-                # o2, d2 = side_overlap_or_distance(s2, reference_polys_px, clearance_px=4.0)
+                o1, d1 = side_overlap_or_distance(s1, reference_polys_px, clearance_px=4.0)
+                o2, d2 = side_overlap_or_distance(s2, reference_polys_px, clearance_px=4.0)
 
-                # if o1 and not o2:
-                #     chosen = s1
-                # elif o2 and not o1:
-                #     chosen = s2
-                # elif o1 and o2:
-                #     def right_score(s): return max(s[0][0], s[1][0])
-                #     chosen = s1 if right_score(s1) >= right_score(s2) else s2
-                # else:
-                #     chosen = s1 if d1 <= d2 else s2
+                if o1 and not o2:
+                    chosen = s1
+                elif o2 and not o1:
+                    chosen = s2
+                elif o1 and o2:
+                    def right_score(s): return max(s[0][0], s[1][0])
+                    chosen = s1 if right_score(s1) >= right_score(s2) else s2
+                else:
+                    chosen = s1 if d1 <= d2 else s2
 
-                # if chosen:
-                #     chosen_mid = inset_midpoint_on_side_mm(
-                #         chosen[0], chosen[1], pts_px.tolist(),
-                #         inset_mm=INSET_MM.get("Raw Crystal Carrier", 1.0)
-                #     )
-                #     pygame.draw.circle(virtual_screen.surface, (255,255,0),
-                #                        (int(chosen_mid[0]), int(chosen_mid[1])), 6)
-                angle_theta = np.degrees(np.arctan2(-X_mm, Y_mm))
-                angle_phi = angle_deg
-                d = 15.0
-                rotate_angle = (angle_phi - angle_theta) if angle_phi > 0 else (180 + angle_phi - angle_theta)
-                if angle_phi >= 0:
-                    cmx = X_mm + d*math.sin(math.radians(angle_phi))
-                    cmy = Y_mm - d*math.cos(math.radians(angle_phi))
-                elif angle_phi < 0:
-                    cmx = X_mm - d*math.sin(math.radians(angle_phi))
-                    cmy = Y_mm + d*math.cos(math.radians(angle_phi))
-                pickup_events.append({
-                    "class": "raw_crystal_carrier",
-                    "ts": utc_now(),
-                    "center_x_mm": X_mm, "center_y_mm": Y_mm,
-                    "width_mm": width_mm, "height_mm": height_mm,
-                    "pickup_x_mm": cmx, "pickup_y_mm": cmy,
-                    "angle_deg": angle_deg,
-                    "rotate_angle": rotate_angle
+                if chosen:
+                    chosen_mid = inset_midpoint_on_side_mm(
+                        chosen[0], chosen[1], pts_px.tolist(),
+                        inset_mm=INSET_MM.get("Raw Crystal Carrier", 1.0)
+                    )
+                    pygame.draw.circle(virtual_screen.surface, (255,255,0),
+                                       (int(chosen_mid[0]), int(chosen_mid[1])), 6)
+                    cmx, cmy = px_to_mm(chosen_mid[0], chosen_mid[1])
+                    pickup_events.append({
+                        "class": "Raw Crystal Carrier",
+                        "ts": utc_now(),
+                        "center_x_mm": X_mm, "center_y_mm": Y_mm,
+                        "width_mm": width_mm, "height_mm": height_mm,
+                        "pickup_x_mm": cmx, "pickup_y_mm": cmy,
+                        "angle_deg": angle_deg
                     })
 
             # Minimal label
